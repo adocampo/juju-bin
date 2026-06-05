@@ -1,0 +1,91 @@
+name: Auto-update juju-bin
+
+on:
+  schedule:
+    - cron: '0 8 * * *'   # Daily at 08:00 UTC
+  workflow_dispatch:        # Manual trigger from GitHub UI
+
+permissions:
+  contents: write           # Needed to push the version bump commit
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    container:
+      image: archlinux:base  # Provides makepkg for .SRCINFO generation
+
+    steps:
+      - name: Install dependencies
+        run: pacman -Sy --noconfirm --needed git curl openssh jq
+
+      - uses: actions/checkout@v4
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Check latest upstream juju release
+        id: release
+        run: |
+          LATEST=$(curl -s "https://api.github.com/repos/juju/juju/releases/latest" \
+            | jq -r '.tag_name' | sed 's/^v//')
+          CURRENT=$(grep '^pkgver=' PKGBUILD | cut -d= -f2)
+          echo "latest=$LATEST"  >> "$GITHUB_OUTPUT"
+          echo "current=$CURRENT" >> "$GITHUB_OUTPUT"
+          if [ "$LATEST" = "$CURRENT" ]; then
+            echo "update=false" >> "$GITHUB_OUTPUT"
+            echo "Already up to date: $CURRENT"
+          else
+            echo "update=true" >> "$GITHUB_OUTPUT"
+            echo "Update available: $CURRENT → $LATEST"
+          fi
+
+      - name: Calculate sha256sums for new release
+        id: sums
+        if: steps.release.outputs.update == 'true'
+        run: |
+          VERSION="${{ steps.release.outputs.latest }}"
+          BASE="https://github.com/juju/juju/releases/download/v${VERSION}"
+          echo "Downloading amd64 tarball to compute checksum..."
+          SHA_AMD64=$(curl -sL "${BASE}/juju-${VERSION}-linux-amd64.tar.xz" | sha256sum | awk '{print $1}')
+          echo "Downloading arm64 tarball to compute checksum..."
+          SHA_ARM64=$(curl -sL "${BASE}/juju-${VERSION}-linux-arm64.tar.xz" | sha256sum | awk '{print $1}')
+          echo "amd64=$SHA_AMD64" >> "$GITHUB_OUTPUT"
+          echo "arm64=$SHA_ARM64" >> "$GITHUB_OUTPUT"
+
+      - name: Update PKGBUILD and regenerate .SRCINFO
+        if: steps.release.outputs.update == 'true'
+        run: |
+          VERSION="${{ steps.release.outputs.latest }}"
+          SHA_AMD64="${{ steps.sums.outputs.amd64 }}"
+          SHA_ARM64="${{ steps.sums.outputs.arm64 }}"
+
+          sed -i "s/^pkgver=.*/pkgver=${VERSION}/"                        PKGBUILD
+          sed -i "s/^pkgrel=.*/pkgrel=1/"                                 PKGBUILD
+          sed -i "s/sha256sums_x86_64=('[^']*')/sha256sums_x86_64=('${SHA_AMD64}')/" PKGBUILD
+          sed -i "s/sha256sums_aarch64=('[^']*')/sha256sums_aarch64=('${SHA_ARM64}')/" PKGBUILD
+
+          makepkg --printsrcinfo > .SRCINFO
+
+      - name: Commit and push to GitHub
+        if: steps.release.outputs.update == 'true'
+        run: |
+          git config user.name  "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add PKGBUILD .SRCINFO
+          git commit -m "upgpkg: juju-bin ${{ steps.release.outputs.latest }}"
+          git push
+
+      - name: Set up AUR SSH key
+        if: steps.release.outputs.update == 'true'
+        run: |
+          mkdir -p ~/.ssh
+          echo "${{ secrets.AUR_SSH_PRIVATE_KEY }}" > ~/.ssh/aur_key
+          chmod 600 ~/.ssh/aur_key
+          printf 'Host aur.archlinux.org\n  IdentityFile ~/.ssh/aur_key\n  User aur\n  StrictHostKeyChecking no\n' \
+            > ~/.ssh/config
+          chmod 600 ~/.ssh/config
+
+      - name: Push to AUR
+        if: steps.release.outputs.update == 'true'
+        run: |
+          git remote add aur ssh://aur@aur.archlinux.org/juju-bin.git
+          git push aur HEAD:master
